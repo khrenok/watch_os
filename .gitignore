@@ -1,0 +1,15 @@
+# ESP-IDF build artifacts
+build/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# Host test binaries
+components/*/test/swos_*_tests
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

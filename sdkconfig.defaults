@@ -1,0 +1,9 @@
+# SWOS default sdkconfig (ESP32 classic, ESP-IDF v5.x)
+# 1 tick = 1 ms — the RAII chrono layer relies on this for readable timeouts.
+CONFIG_FREERTOS_HZ=1000
+
+# The wrapper is designed for a no-exceptions policy: errors are panics.
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+
+# app_main() spawns several demo tasks; give it room to run them.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
