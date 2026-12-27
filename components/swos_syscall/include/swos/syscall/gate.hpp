@@ -224,7 +224,7 @@ private:
             gu->window_start = now; // window rolled over: refill
             gu->calls_left = gu->budget;
         }
-        if (gu->calls_left  == 0) {
+        if (gu->calls_left == 0) {
             return false;
         }
         --gu->calls_left;

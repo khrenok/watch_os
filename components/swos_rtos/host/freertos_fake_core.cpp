@@ -87,8 +87,36 @@ struct FakeTask {
     std::atomic<bool>       body_done{false};
 };
 
-// Identity of the running fake task (nullptr in the main thread).
+// Identity of the running fake task. Real FreeRTOS has no "null task":
+// every thread of execution IS a task (app_main runs in the main task).
+// The fake mirrors that: any thread that asks gets a lazily-created
+// ambient identity, unique per OS thread, so code that distinguishes
+// callers by handle (the syscall gate) behaves the same on host and
+// target. Threads created via xTaskCreate replace the ambient identity
+// with their real FakeTask.
 static thread_local FakeTask *t_self = nullptr;
+
+namespace {
+// Ambient identity: one FakeTask-shaped stub per OS thread that asks
+// without owning a spawned task. Never deleted; test binaries are
+// short-lived. Registered in a list for leak audits to skip.
+std::mutex g_ambient_mtx;
+FakeTask *g_ambient_head = nullptr;
+
+FakeTask *ambient_identity()
+{
+    static thread_local FakeTask *mine = [] {
+        auto *t = new FakeTask;
+        t->name = "ambient";
+        {
+            std::lock_guard<std::mutex> lk(g_ambient_mtx);
+            g_ambient_head = t; // diagnostic registry, never unwound
+        }
+        return t;
+    }();
+    return mine;
+}
+} // namespace
 
 TickType_t xTaskGetTickCount()
 {
@@ -178,7 +206,13 @@ void vTaskDelay(TickType_t ticks)
     std::this_thread::sleep_for(std::chrono::milliseconds(ticks));
 }
 
-TaskHandle_t xTaskGetCurrentTaskHandle() { return t_self; }
+TaskHandle_t xTaskGetCurrentTaskHandle()
+{
+    if (t_self == nullptr) {
+        return ambient_identity(); // main thread / raw std::thread
+    }
+    return t_self;
+}
 
 BaseType_t xTaskAbortDelay(TaskHandle_t)
 {

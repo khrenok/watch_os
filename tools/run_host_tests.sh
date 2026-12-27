@@ -39,6 +39,7 @@ g++ -std=c++17 -Og -Wall -Wextra -Werror -fno-exceptions -fno-rtti -pthread \
     -I"$ROOT/components/swos_mem/include" \
     -I"$ROOT/components/swos_io/include" \
     -I"$ROOT/components/swos_wdg/include" \
+    -I"$ROOT/components/swos_syscall/include" \
     -c "$ROOT/main/main.cpp" -o /tmp/swos_main_host.o || rc=1
 
 echo
