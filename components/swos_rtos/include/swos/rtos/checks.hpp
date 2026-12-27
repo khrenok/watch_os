@@ -47,7 +47,7 @@ inline const char *status_name(const void *) { return "nullptr pointer"; }
     do {                                                                       \
         auto _swos_v = (expr);                                                  \
         if (!::swos::rtos::detail::is_ok(_swos_v)) {                            \
-            ::swos::rtos::panic("kernel call failed", __FILE__, __LINE__, #expr); \\
+            ::swos::rtos::panic("kernel call failed", __FILE__, __LINE__, #expr); \
         }                                                                      \
     } while (0)
 
@@ -63,8 +63,8 @@ inline const char *status_name(const void *) { return "nullptr pointer"; }
 // SWOS_ASSERT(cond): plain invariant check, no kernel call involved.
 #define SWOS_ASSERT(cond)                                                      \
     do {                                                                       \
-        if (!(cond)) {                                                         \
-            ::swos::rtos::panic("assertion failed", __FILE__, __LINE__, #cond); \\
+        if (!(cond)) {                                                          \
+            ::swos::rtos::panic("assertion failed", __FILE__, __LINE__, #cond); \
         }                                                                      \
     } while (0)
 
