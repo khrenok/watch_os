@@ -11,7 +11,7 @@
  *                       context only (allocates).
  *  - post_static(fn,ctx) queues a trivially-copyable {fn, ctx} pair.
  *                       No allocation, ISR-safe: this is the path used
- * *                       by Signal and by drivers from ISRs.
+ *                       by Signal and by drivers from ISRs.
  *
  * Lifecycle contract (matters!):
  *  - lifecycle calls (start/stop) come from one task only;
