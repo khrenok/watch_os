@@ -7,6 +7,11 @@ managed_components/
 
 # Host test binaries
 components/*/test/swos_*_tests
+components/*/test/smoke_*
+
+# Third-party sources fetched by tools/fetch_lua.sh (pinned tarball,
+# sha256-verified — see the script; kept out of the repo on purpose)
+third_party/
 
 # Editors / OS
 .vscode/
