@@ -110,7 +110,7 @@ System::shutdown()  # stop в ОБРАТНОМ порядке: sysmon, ui, senso
 жив (иначе диспетч допечатывал бы в мёртвого подписчика); sensor
 останавливается до WDG; COM умирает последним и его drain-проход
 происходит, пока сигнал ещё жив. Формальный контракт `Signal`: диспетчер
-останавливается раньше сигналов — в демо это обеспечивается порядком
+останавливается раньше сигналов — в демо это обеспечено порядком
 остановки модулей и порядком членов `ComModule`.
 
 ### API в две минуты (этап 2)
@@ -148,7 +148,7 @@ if (pool.try_allocate() == nullptr) { /* перегруз: политика у �
 
 // --- Io: кнопка с антидребезгом ----------------------------------------
 io::Gpio btn_pin{0, io::Dir::Input, io::Pull::Up};
-io::Button boot{"btn_boot", btn_pin, /*active_low=*/true, 800,
+io::Button boot{"btn_boot", btn_pin_, /*active_low=*/true, 800,
                 [] { on_click(); }, [] { on_long(); }};
 boot.start();             // опрос каждые 10 мс
 
@@ -272,7 +272,7 @@ Bridge bridge{app, events};               // sys.* поверх Caller
 bridge.bind(caller);                      // гостевая задача, после register_guest
 auto st = bridge.deliver(*events.pop());  // колбек защищён + бюджетирован
 bridge.detach_all();                      // отписки с повтором против Busy
-app.close();                              // аудит: 0 байт утечило из арены
+app.close();                              // аудит: 0 байт утечкило из арены
 ```
 
 Сторона приложения — Lua:
