@@ -12,6 +12,13 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 rc=0
 
+# The stage-4 Lua runtime builds the pinned Lua 5.4.8 sources both on
+# the host and on the target: fetch them once (sha256-pinned).
+if [ ! -f "$ROOT/third_party/lua-5.4.8/src/lua.h" ]; then
+    echo "==> third_party/lua missing — running tools/fetch_lua.sh"
+    bash "$ROOT/tools/fetch_lua.sh" || rc=1
+fi
+
 for t in "$ROOT"/components/*/test; do
     [ -f "$t/Makefile" ] || continue
     echo "==> $(basename "$(dirname "$t")")"
@@ -40,6 +47,8 @@ g++ -std=c++17 -Og -Wall -Wextra -Werror -fno-exceptions -fno-rtti -pthread \
     -I"$ROOT/components/swos_io/include" \
     -I"$ROOT/components/swos_wdg/include" \
     -I"$ROOT/components/swos_syscall/include" \
+    -I"$ROOT/components/swos_lua/include" \
+    -isystem "$ROOT/third_party/lua-5.4.8/src" \
     -c "$ROOT/main/main.cpp" -o /tmp/swos_main_host.o || rc=1
 
 echo

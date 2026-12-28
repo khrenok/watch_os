@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: MIT
 /*
- * main.cpp — SWOS stage-3 demo: the syscall trust boundary.
+ * main.cpp — SWOS stage-4 demo: the Lua application runtime.
  *
- * Stage-2 composition (five modules, OS lifecycle) plus the new
- * untrusted guest:
+ * Stage-2 composition (five modules, OS lifecycle) plus the
+ * untrusted guest — now a real application runtime:
  *
  *   com      Dispatcher + the `temp` signal (published to SYSCALL)
  *   wdg      checkpoint supervision (sensor + guest supervised)
  *   sensor   publishes temperature samples
  *   ui       subscribes to samples, blinks the LED, reads BOOT
  *   sysmon   periodic health: uptime, stacks, heap, pool telemetry
- *   guest    UNTRUSTED code: talks to the system ONLY through the
- *            syscall table (ping/clock/signal/queue/gpio/pool info),
- *            admitted by the Gate with its own call budget
+ *   lua_guest  UNTRUSTED LUA: a sandboxed VM (source-only load,
+ *            whitelisted stdlib, 32 KiB arena, instruction budget)
+ *            whose only door is the syscall table, admitted by the
+ *            Gate with its own call budget
  *
- * The demo's point: the guest task does not link, see or touch any
- * module API. Its whole world is a Caller hook + flat words. It:
- *   - pings the boundary and checks the ABI version,
+ * The demo's point: the guest app does not link, see or touch any
+ * module API. Its whole world is `sys.*` + flat words. It:
+ *   - pings the boundary and checks the ABI version (Lua gets BOTH
+ *     result words of ping: echo + ABI version),
  *   - subscribes to the temperature signal through a published
  *     trampoline (delivered in the dispatcher context),
  *   - pops UI button events from a queue the kernel published,
@@ -24,7 +26,7 @@
  *   - reports pool telemetry it reads via mem_pool_info,
  *   - and hits its budget wall on purpose, live.
  *
- * Flash & watch:
+ * Flash & watch (after `bash tools/fetch_lua.sh` once):
  *   idf.py set-target esp32 && idf.py build
  *   idf.py -p /dev/ttyUSB0 flash monitor
  */
@@ -36,6 +38,7 @@
 #include "swos/io/io.hpp"
 #include "swos/wdg/wdg.hpp"
 #include "swos/syscall/syscall.hpp"
+#include "swos/lua/lua.hpp"
 
 #include "esp_log.h"
 
@@ -216,7 +219,7 @@ public:
     }
 
     // Handles the guest received at handshake (kernel passes them
-    // through the guest's init block, see GuestRuntimeModule).
+    // through the guest's init block, see LuaGuestModule).
     Word led_handle() const { return led_handle_; }
     Word queue_handle() const { return queue_handle_; }
 
@@ -299,189 +302,240 @@ private:
 };
 
 // -----------------------------------------------------------------------
-// GuestRuntime: hosts the UNTRUSTED task. In stage 4 this module is
-// the Lua/WASM VM; today its body is plain C++, but discipline is
-// already real: the task's whole world is the Client + two handle
-// words. No module reference, no kernel header, nothing else.
-class GuestRuntimeModule final : public swos::os::Module {
+// LuaGuest: the stage-4 application runtime. The stage-3 C++ guest
+// became what it always pretended to be: untrusted code that does not
+// even share a language with the kernel. Its whole world is the
+// boundary — sys.* over a Caller hook, capability words injected as
+// globals — plus the sandbox walls of the VM itself:
+//
+//   source-only load, whitelisted stdlib, private _ENV, a bounded
+//   arena (the app physically cannot allocate past 32 KiB), an
+//   instruction budget per callback, and the Gate's call budget on
+//   top. A hostile script can spam, spin or leak — it gets Busy,
+//   "budget exceeded" and "not enough memory" back, and the watch
+//   keeps running.
+class LuaGuestModule final : public swos::os::Module {
 public:
-    GuestRuntimeModule(ComModule &com, UiModule &ui, WdgModule &wdg)
-        : com_(com), ui_(ui), wdg_(wdg)
+    LuaGuestModule(ComModule &com, UiModule &ui, WdgModule &wdg)
+        : com_(com), ui_(ui), wdg_(wdg), app_{{/*heap_bytes=*/32 * 1024,
+                                              /*instr_budget=*/200000}}
     {
+        app_.set_log(&LuaGuestModule::on_print, this);
     }
 
-    const char *name() const override { return "guest"; }
+    const char *name() const override { return "lua_guest"; }
 
     void init() override
     {
-        // Publish the flat temperature signal and a scratch pool for
-        // the guest — the ONLY kernel objects it will ever reach.
+        // Publish the flat temperature signal and a scratch pool —
+        // the ONLY kernel objects the app will ever reach.
         temp_handle_ = kctx.signals.put(&com_.temp_centi);
         pool_handle_ = kctx.pools.put(&guest_pool_);
         SWOS_CHECK(temp_handle_ != swos::syscall::kNilHandle);
         SWOS_CHECK(pool_handle_ != swos::syscall::kNilHandle);
-        // Supervise the guest too: untrusted code gets a checkpoint.
-        ckpt_ = wdg_.wdg.register_checkpoint("guest", /*period_ms=*/1000);
+        // Supervise the guest task like any other.
+        ckpt_ = wdg_.wdg.register_checkpoint("lua_guest", /*period_ms=*/1000);
         SWOS_CHECK(ckpt_ != nullptr);
+
+        // The "init block": capability words, injected as globals into
+        // the app's private env — handles are ALL the wiring the guest
+        // ever sees of the kernel objects.
+        app_.set_global_u32("SW_LED", ui_.led_handle());
+        app_.set_global_u32("SW_QUEUE", ui_.queue_handle());
+        app_.set_global_u32("SW_POOL", pool_handle_);
+        app_.set_global_u32("SW_TEMP", temp_handle_);
+
+        const auto st = app_.load_source(kScript, "guest_app");
+        if (st != swos::lua::RunStatus::Ok) {
+            ESP_LOGE(kTag, "lua_guest: script load failed (%s): %s",
+                     swos::lua::status_name(st), app_.last_error());
+            SWOS_CHECK_MSG(false, "lua_guest: app script did not load");
+            return;
+        }
+        ESP_LOGI(kTag, "lua_guest: script loaded, stdlib %lu B in a %lu B arena",
+                 static_cast<unsigned long>(app_.heap_stats().used),
+                 static_cast<unsigned long>(app_.heap_stats().capacity));
     }
 
     void start() override
     {
-        // The Caller hook is the ONLY thing handed to the guest: flat
-        // requests in, flat responses out. Budget: 50 calls/second —
-        // plenty for a watch face, useless for a busy-loop.
-        guest_gate_ = std::make_unique<Gate>(swos::rtos::Task::spawn(
-            "guest", 4096, swos::rtos::Task::Prio::Low, [this] { run(); }));
-        swos::os::System::instance().register_task("guest", guest_gate_.get());
+        running_.store(true, std::memory_order_relaxed);
+        task_ = std::make_unique<swos::rtos::Task>(swos::rtos::Task::spawn(
+            "lua_guest", swos::rtos::Task::kDefaultStack,
+            // Normal, not the reserved Realtime band: a guest must
+            // never preempt kernel modules; the reservation stays for
+            // a future hard-RT shell path.
+            swos::rtos::Task::Prio::Normal, [this] { run(); }));
+        swos::os::System::instance().register_task("lua_guest", task_.get());
     }
 
     void stop() override
     {
         running_.store(false, std::memory_order_relaxed);
-        if (guest_gate_) {
-            guest_gate_->join();
-            guest_gate_.reset();
+        if (task_) {
+            task_->join();
+            task_.reset();
         }
-        swos::os::System::instance().unregister_task("guest");
+        swos::os::System::instance().unregister_task("lua_guest");
+        // Retire kernel-side objects BEFORE the members die: a stale
+        // guest handle resolves to Invalid, never to a dangling one.
         kctx.signals.remove(temp_handle_);
         kctx.pools.remove(pool_handle_);
+        // Free the app's own resources: subscriptions through the
+        // boundary, then the VM itself, with the arena leak audit.
+        bridge_.detach_all();
+        const auto hs = app_.heap_stats();
+        ESP_LOGI(kTag, "lua_guest: closing VM (peak %lu/%lu B, errors %lu)",
+                 static_cast<unsigned long>(hs.peak),
+                 static_cast<unsigned long>(hs.capacity),
+                 static_cast<unsigned long>(app_.error_count()));
+        app_.close();
+        SWOS_CHECK(app_.leak_bytes() == 0); // the sandbox audit
     }
 
 private:
-    using Gate = swos::rtos::Task;
+    // The guest app: the stage-3 C++ guest retold in Lua. Everything
+    // crosses the boundary — ping/ABI, the temp signal via a
+    // trampoline-turned-event-queue, button clicks, the LED, pool
+    // telemetry, and the deliberate budget-wall burst.
+    static constexpr const char *kScript = R"LUA(
+        local led, queue, pool, temp = SW_LED, SW_QUEUE, SW_POOL, SW_TEMP
+        local last_temp = -1
+        local printed = -1
+        local budget_hits = 0
+        local samples = 0
+        local tick_n = 0
 
-    // The guest body. NOTE: everything it touches arrives as WORDS:
-    // handles picked up from the module wiring, the Caller hook, the
-    // budget. This is the shape of stage-4 app code.
+        function on_start()
+            local pong, abi = sys.ping(41)
+            if not pong then
+                print("guest: boundary refused ping: " .. tostring(abi))
+                return
+            end
+            print(string.format("guest: ping ok (%d), ABI v%d", pong, abi))
+            local id, err = sys.subscribe(temp, function(c)
+                last_temp = c
+                samples = samples + 1
+            end)
+            if not id then
+                print("guest: subscribe refused: " .. tostring(err))
+            end
+        end
+
+        function on_tick()
+            local now = sys.time_now_ms()
+            if now then sys.gpio_write(led, (now // 500) % 2) end
+
+            if last_temp >= 0 and last_temp ~= printed then
+                printed = last_temp
+                print(string.format("guest: temp = %d.%02d C (via signal)",
+                                    last_temp // 100, last_temp % 100))
+            end
+
+            for i = 1, 4 do
+                local evt = sys.queue_pop(queue, 0)
+                if not evt then break end
+                print("guest: click event (via queue)")
+            end
+
+            tick_n = tick_n + 1
+            if tick_n % 4 == 0 then
+                local cap, free, peak = sys.mem_pool_info(pool)
+                if cap then
+                    print(string.format("guest: sysmon pool %d/%d used (peak %d)",
+                                        cap - free, cap, peak))
+                end
+            end
+
+            -- the live budget-wall demo: burst pings until the gate
+            -- says Busy — and keep living to tell about it.
+            while sys.ping(0) do budget_hits = budget_hits + 1 end
+            budget_hits = budget_hits + 1
+        end
+
+        function on_stop()
+            print(string.format("guest down: %d samples, %d budget-wall hits",
+                                samples, budget_hits))
+        end
+    )LUA";
+
+    // The guest task: register at the gate, bind the sys.* surface,
+    // then pump events (signal deliveries) and idle ticks through the
+    // VM. All Lua execution is protected + budgeted by the runtime.
     void run()
     {
-        // --- guest init block (handshake) ------------------------------
-        // Register itself at the gate: only then may it call at all.
         swos::syscall::Gate<4> gate;
         if (!gate.register_guest(/*budget_per_second=*/50)) {
-            ESP_LOGE(kTag, "guest: gate registration failed");
+            ESP_LOGE(kTag, "lua_guest: gate registration failed");
             return;
         }
-        swos::syscall::Caller caller = [this, &gate](const swos::syscall::Request &r) {
-            return gate.invoke(r, swos::syscall::BuiltinRegistry{}, &kctx);
-        };
-        swos::syscall::Client cl{caller};
+        swos::syscall::Caller caller =
+            [&gate](const swos::syscall::Request &r) {
+                return gate.invoke(r, swos::syscall::BuiltinRegistry{}, &kctx);
+            };
+        bridge_.bind(caller);
 
-        const auto pong = cl.ping(41);
-        if (!pong.ok()) {
-            ESP_LOGE(kTag, "guest: boundary refused ping: %s",
-                     swos::syscall::status_name(pong.status));
+        auto st = app_.call("on_start", 0, nullptr);
+        if (st != swos::lua::RunStatus::Ok) {
+            ESP_LOGE(kTag, "lua_guest: on_start failed (%s): %s",
+                     swos::lua::status_name(st), app_.last_error());
             return;
         }
-        ESP_LOGI(kTag, "guest: ping ok (%lu), ABI v%lu",
-                 static_cast<unsigned long>(pong.value),
-                 static_cast<unsigned long>(cl.ping(0).status == swos::syscall::Status::Ok
-                                                ? 1u
-                                                : 0u));
-
-        // Handles are passed through the "init block" — in stage 4 the
-        // runtime receives them from its loader, not from kernel code.
-        const Word led = ui_.led_handle();
-        const Word queue = ui_.queue_handle();
-        const Word pool = pool_handle_;
-        const Word temp_signal = temp_handle_;
-
-        // Subscribe to the temperature signal via a static trampoline:
-        // values land in guest_state, read from the guest loop below.
-        if (!cl.signal_subscribe(temp_signal, &on_temp, 0).ok()) {
-            ESP_LOGE(kTag, "guest: subscribe refused");
-            return;
-        }
-
-        // --- guest main loop ------------------------------------------
         ESP_LOGI(kTag, "guest task up");
-        Word last_seen_temp = 0;
-        std::uint32_t budget_hits = 0;
+
         while (running_.load(std::memory_order_relaxed)) {
-            ckpt_->hit();
-
-            // 1) LED heartbeat through the boundary.
-            const auto now = cl.time_now_ms();
-            if (now.ok()) {
-                (void)cl.gpio_write(led, (now.value / 500) % 2);
+            ckpt_->hit(); // liveness, like every supervised task
+            auto ev = events_.pop(/*timeout_ms=*/100);
+            if (ev.has_value()) {
+                (void)bridge_.deliver(*ev); // errors are counted statuses
+                continue;
             }
-
-            // 2) temperature samples the signal delivered.
-            const Word t = guest_temp.load(std::memory_order_relaxed);
-            if (t != last_seen_temp) {
-                last_seen_temp = t;
-                ESP_LOGI(kTag, "guest: temp = %lu.%02lu C (via signal)",
-                         static_cast<unsigned long>(t / 100),
-                         static_cast<unsigned long>(t % 100));
-            }
-
-            // 3) button events from the published queue.
-            for (int i = 0; i < 4; ++i) {
-                auto evt = cl.queue_pop(queue, /*timeout_ms=*/0);
-                if (!evt.ok()) {
-                    break; // empty
-                }
-                ESP_LOGI(kTag, "guest: click event #%lu (via queue)",
-                         static_cast<unsigned long>(evt.value));
-            }
-
-            // 4) once a second: pool telemetry through the boundary.
-            if (ticks_++ % 4 == 0) {
-                auto pi = cl.mem_pool_info(pool);
-                if (pi.ok()) {
-                    ESP_LOGI(kTag, "guest: sysmon pool %lu/%lu used (peak %lu)",
-                             static_cast<unsigned long>(
-                                 pi.value.capacity - pi.value.free_slots),
-                             static_cast<unsigned long>(pi.value.capacity),
-                             static_cast<unsigned long>(pi.value.peak_used));
+            if (app_.has_global("on_tick")) {
+                st = app_.call("on_tick", 0, nullptr);
+                if (st != swos::lua::RunStatus::Ok) {
+                    ESP_LOGW(kTag, "lua_guest: on_tick -> %s (%s)",
+                             swos::lua::status_name(st), app_.last_error());
                 }
             }
-
-            // 5) live budget-wall demonstration: a burst of pings until
-            // the gate answers Busy — proving the guest cannot hog the
-            // boundary no matter how hard it tries.
-            while (cl.ping(0).ok()) {
-                ++budget_hits;
-            }
-            ++budget_hits; // count the Busy one
-
-            swos::rtos::sleep_ms(250);
         }
-        ESP_LOGI(kTag, "guest task down (budget wall hits: %lu)",
-                 static_cast<unsigned long>(budget_hits));
+        // The script gets its own last word (event list is drained by
+        // then; on_stop cannot cross the boundary per Signal contract,
+        // it only prints).
+        (void)app_.call("on_stop", 0, nullptr);
+        ESP_LOGI(kTag, "guest task down");
         (void)gate.unregister_guest();
     }
 
-    // Static trampoline: the only shape the boundary accepts. Delivery
-    // happens in the dispatcher context (Signal semantics).
-    static void on_temp(Word centi, void *)
+    // print() hook: the VM's only stdio is the log.
+    static void on_print(const char *line, std::size_t len, void *ctx)
     {
-        guest_temp.store(centi, std::memory_order_relaxed);
+        (void)len;
+        (void)ctx;
+        ESP_LOGI(kTag, "%s", line);
     }
 
-    ComModule      &com_;
-    UiModule       &ui_;
-    WdgModule      &wdg_;
-    Word            temp_handle_ = 0;
-    Word            pool_handle_ = 0;
-    // The guest's scratch space: kernel-side, reached only through
-    // mem_pool_info today (allocation calls arrive with the runtime).
-    swos::mem::Pool<Word, 8> guest_pool_;
-    swos::wdg::Checkpoint *ckpt_ = nullptr;
-    std::unique_ptr<Gate> guest_gate_;
-    std::atomic<bool> running_{true};
-    std::uint32_t    ticks_ = 0;
-    static std::atomic<Word> guest_temp;
+    ComModule                  &com_;
+    UiModule                   &ui_;
+    WdgModule                  &wdg_;
+    Word                        temp_handle_ = 0;
+    Word                        pool_handle_ = 0;
+    swos::mem::Pool<Word, 8>    guest_pool_;
+    swos::wdg::Checkpoint      *ckpt_ = nullptr;
+    std::unique_ptr<swos::rtos::Task> task_;
+    std::atomic<bool>           running_{false};
+    // Declaration order IS wiring order: app -> events -> bridge.
+    swos::lua::LuaApp                    app_;
+    swos::rtos::Queue<swos::lua::GuestEvent> events_{8};
+    swos::lua::Bridge                    bridge_{app_, events_};
 };
 
-std::atomic<Word> GuestRuntimeModule::guest_temp{0};
 
 } // namespace
 
 // ---------------------------------------------------------------------------
 extern "C" void app_main()
 {
-    ESP_LOGI(kTag, "SWOS stage 3: syscall trust boundary demo");
+    ESP_LOGI(kTag, "SWOS stage 4: Lua application runtime demo");
 
     // Module composition — done once, statically, at bring-up.
     ComModule    com;
@@ -489,7 +543,7 @@ extern "C" void app_main()
     SensorModule sensor{com, wdg};
     UiModule     ui{com};
     SysMonModule sysmon;
-    GuestRuntimeModule guest{com, ui, wdg};
+    LuaGuestModule lua_guest{com, ui, wdg};
 
     auto &sys = swos::os::System::instance();
     sys.register_module(com);
@@ -497,7 +551,7 @@ extern "C" void app_main()
     sys.register_module(sensor);
     sys.register_module(ui);
     sys.register_module(sysmon);
-    sys.register_module(guest);
+    sys.register_module(lua_guest);
 
     sys.bringup(); // init all, then start all, in registration order
     ESP_LOGI(kTag, "system running: %lu modules (%lu syscalls published)",
@@ -509,7 +563,7 @@ extern "C" void app_main()
     swos::rtos::sleep_ms(6000);
 
     ESP_LOGI(kTag, "shutting down");
-    sys.shutdown(); // stop all, reverse order: guest, sysmon, ui, sensor, wdg, com
+    sys.shutdown(); // reverse order: lua_guest, sysmon, ui, sensor, wdg, com
 
     ESP_LOGI(kTag, "clean shutdown complete: uptime=%lu ms, last reboot=%s",
              static_cast<unsigned long>(sys.uptime()),
