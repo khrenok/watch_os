@@ -148,7 +148,7 @@ if (pool.try_allocate() == nullptr) { /* перегруз: политика у �
 
 // --- Io: кнопка с антидребезгом ----------------------------------------
 io::Gpio btn_pin{0, io::Dir::Input, io::Pull::Up};
-io::Button boot{"btn_boot", btn_pin_, /*active_low=*/true, 800,
+io::Button boot{"btn_boot", btn_pin, /*active_low=*/true, 800,
                 [] { on_click(); }, [] { on_long(); }};
 boot.start();             // опрос каждые 10 мс
 
